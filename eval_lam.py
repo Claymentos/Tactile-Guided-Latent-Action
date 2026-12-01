@@ -1,4 +1,7 @@
-"""Évaluation d'un checkpoint TactileLAM : les actions latentes encodent-elles les mouvements des doigts ?
+"""Évaluation d'un checkpoint TactileLAM ou LAM : les actions latentes encodent-elles les mouvements des doigts ?
+
+Un LAM (lam.lam.LAM, sans tête tactile) est évalué de la même façon : les gants d'EgoTouch servent toujours de vérité
+terrain pour les sondes, seules les mesures qui demandent la tête tactile (flexion prédite par code) sont sautées.
 
 Les actions sont calculées sur un split d'EgoTouch (vidéo seule, comme à l'inférence), puis :
 
@@ -57,7 +60,7 @@ _BEND_SENSORS_OF_FINGER = [[ALL_BEND_CELLS.index(cell) for cell in cells] for ce
 # ----------------------------------------------------------------------------------------------------------------------
 
 def load_model(checkpoint, config_path, device):
-    """Le TactileLAM du checkpoint Lightning, construit avec le model_config.yaml sauvegardé par train.py."""
+    """Le TactileLAM ou LAM du checkpoint Lightning, construit avec le model_config.yaml sauvegardé par train.py."""
     config_path = Path(config_path) if config_path else Path(checkpoint).parent / 'model_config.yaml'
     config = OmegaConf.load(config_path)
     model = instantiate(config.algo.model)
@@ -291,6 +294,7 @@ def ternary(x, tau):
 @torch.no_grad()
 def collect(model, loader, camera, args, device, patch_size):
     K = model.vq.codebook_size
+    has_tactile = hasattr(model, 'predict_tactile')                                  # False : LAM sans tête tactile
     codebook = model.vq.dequantize(torch.arange(K, device=device)[None])[0]          # (K, D)
     attention = None
     records = {k: [] for k in ('z', 'code', 'feat_diff', 'dbend', 'dpressure', 'onset', 'offset', 'shift',
@@ -353,7 +357,8 @@ def collect(model, loader, camera, args, device, patch_size):
                 video = video.float()
                 s1, s2 = s1 + video, s2 + video ** 2
                 pixel_err.append(((video - target) ** 2).mean((-3, -2, -1)))         # (B, T-1)
-                bend_pred.append(predict_bend(model, enc, tactile, tokens))          # (B, T-1, 2, 5)
+                if has_tactile:
+                    bend_pred.append(predict_bend(model, enc, tactile, tokens))      # (B, T-1, 2, 5)
                 if batch_idx == 0:
                     visuals.append(video[0, 0].cpu())
             inferred_video, _ = decode(model, enc, images, enc['tokens'])
@@ -361,7 +366,7 @@ def collect(model, loader, camera, args, device, patch_size):
                 cyc = cycle_consistency(model, images, images[partner_indices(metadata['episode']).to(device)])
                 for k in cycle:
                     cycle[k].append(cyc[k].float().flatten().cpu())
-        pixel_err, bend_pred = torch.stack(pixel_err), torch.stack(bend_pred)        # (K, B, T-1), (K, B, T-1, 2, 5)
+        pixel_err = torch.stack(pixel_err)                                           # (K, B, T-1)
         variance = (s2 / K - (s1 / K) ** 2).clamp(min=0)                             # (B, T-1, 3, H, W)
         energy = patch_map(variance, patch_size).flatten(0, 1)                       # (N, P)
         ent, top = concentration(energy)
@@ -370,13 +375,15 @@ def collect(model, loader, camera, args, device, patch_size):
         inter['energy_motion_corr'].append(pearson(energy, motion.flatten(0, 1)).cpu())
         inter['visual_std'].append(variance.mean((-3, -2, -1)).sqrt().flatten().cpu())
         inter['real_change'].append((target - images[:, :-1].float()).abs().mean((-3, -2, -1)).flatten().cpu())
-        inter['tactile_std'].append(bend_pred.std(0).flatten(0, 1).cpu())             # (N, 2, 5)
         idx = enc['indices']
         inter['pixel_rank'].append(rank_of_inferred(pixel_err, idx).flatten().float().cpu())
-        bend_err = (bend_pred - dbend[None]).abs().mean((-2, -1))                     # (K, B, T-1)
-        inter['bend_rank'].append(rank_of_inferred(bend_err, idx).flatten().float().cpu())
-        inter['bend_err_inferred'].append(bend_err.gather(0, idx[None])[0].flatten().cpu())
-        inter['bend_err_best'].append(bend_err.min(0).values.flatten().cpu())
+        if has_tactile:
+            bend_pred = torch.stack(bend_pred)                                       # (K, B, T-1, 2, 5)
+            inter['tactile_std'].append(bend_pred.std(0).flatten(0, 1).cpu())         # (N, 2, 5)
+            bend_err = (bend_pred - dbend[None]).abs().mean((-2, -1))                 # (K, B, T-1)
+            inter['bend_rank'].append(rank_of_inferred(bend_err, idx).flatten().float().cpu())
+            inter['bend_err_inferred'].append(bend_err.gather(0, idx[None])[0].flatten().cpu())
+            inter['bend_err_best'].append(bend_err.min(0).values.flatten().cpu())
 
         if batch_idx == 0:
             n = min(args.num_visuals, B * (T - 1))
@@ -477,15 +484,20 @@ def interventions_summary(inter, data_dbend_std):
     if not inter:
         return {}
     K_rank = lambda r: dict(moyen=float(r.mean()), top1=float((r == 1).mean()), hasard=(inter['K'] + 1) / 2)
-    tactile_std = inter['tactile_std'].mean(0)                                        # (2, 5)
-    return dict(
+    summary = dict(
         image_entropie_energie=float(inter['energy_entropy'].mean()),
         image_part_top10_patchs=float(inter['energy_top10'].mean()),
         image_corr_energie_mouvement=float(np.nanmean(inter['energy_motion_corr'])),
         controlabilite_visuelle=float(inter['visual_std'].mean() / max(inter['real_change'].mean(), 1e-8)),
+        rang_code_infere_pixels=K_rank(inter['pixel_rank']),
+    )
+    if 'tactile_std' not in inter:                                                    # LAM : pas de tête tactile
+        return summary
+    tactile_std = inter['tactile_std'].mean(0)                                        # (2, 5)
+    return dict(
+        **summary,
         controlabilite_tactile=float(tactile_std.mean() / max(data_dbend_std.mean(), 1e-8)),
         controlabilite_tactile_par_doigt=dict(zip(FINGERS, (tactile_std.mean(0) / np.maximum(data_dbend_std.reshape(2, 5).mean(0), 1e-8)).round(4).tolist())),
-        rang_code_infere_pixels=K_rank(inter['pixel_rank']),
         rang_code_infere_flexion=K_rank(inter['bend_rank']),
         erreur_flexion_code_infere=float(inter['bend_err_inferred'].mean()),
         erreur_flexion_meilleur_code=float(inter['bend_err_best'].mean()),
@@ -663,7 +675,8 @@ def main():
     print(f"{len(data['code'])} transitions, {len(set(data['episode']))} épisodes")
 
     _, dict_summary = code_dictionary(data, out_dir)
-    summary = dict(checkpoint=str(args.checkpoint), split=args.split, tactile_target=bool(model.tactile_target),
+    summary = dict(checkpoint=str(args.checkpoint), split=args.split, modele=type(model).__name__,
+                   tactile_target=getattr(model, 'tactile_target', None),
                    transitions=len(data['code']), episodes=len(set(data['episode'])),
                    copie={'dbend_abs_moyen': float(np.abs(data['dbend']).mean()),
                           'dbend_std_par_doigt': dict(zip(FINGERS, data['dbend'].reshape(-1, 2, 5).std(0).mean(0).round(4).tolist()))},
