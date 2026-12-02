@@ -11,3 +11,4 @@ outputs/
 runs/
 wandb/
 logs/*
+eval/
