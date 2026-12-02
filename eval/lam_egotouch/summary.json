@@ -1,0 +1,294 @@
+{
+  "checkpoint": "runs/wandb/offline-run-20261127_164045-8buc46vr/checkpoints/last.ckpt",
+  "split": "val",
+  "modele": "LAM",
+  "tactile_target": null,
+  "transitions": 6960,
+  "episodes": 174,
+  "copie": {
+    "dbend_abs_moyen": 0.044550225138664246,
+    "dbend_std_par_doigt": {
+      "pinky": 0.07329999655485153,
+      "ring": 0.09889999777078629,
+      "middle": 0.09780000150203705,
+      "index": 0.07999999821186066,
+      "thumb": 0.09099999815225601
+    }
+  },
+  "sondes": {
+    "z (action continue)": {
+      "dbend_r2_par_doigt": {
+        "pinky": 0.0014,
+        "ring": 0.0009,
+        "middle": 0.0026,
+        "index": 0.0024,
+        "thumb": 0.0046
+      },
+      "dbend_r2": 0.0023551776001598966,
+      "dpressure_r2_par_region": {
+        "pinky": 0.0005,
+        "ring": 0.0005,
+        "middle": -0.0003,
+        "index": 0.0016,
+        "thumb": 0.0046,
+        "palm": 0.0017
+      },
+      "dpressure_r2": 0.001426066466000538,
+      "camera_r2": {
+        "dy": 0.0499,
+        "dx": 0.0344,
+        "|shift|": 0.3984,
+        "|Δpixel|": 0.7844
+      },
+      "contact_onset_auroc_par_region": {
+        "pinky": 0.4939,
+        "ring": 0.5196,
+        "middle": 0.5479,
+        "index": 0.5552,
+        "thumb": 0.5623,
+        "palm": 0.549
+      },
+      "contact_onset_auroc": 0.5379673054433819,
+      "contact_offset_auroc_par_region": {
+        "pinky": 0.535,
+        "ring": 0.5338,
+        "middle": 0.5551,
+        "index": 0.5516,
+        "thumb": 0.5463,
+        "palm": 0.5357
+      },
+      "contact_offset_auroc": 0.5429105095163909,
+      "ratio_doigts_sur_camera": 0.0059119763965455084
+    },
+    "code (one-hot)": {
+      "dbend_r2_par_doigt": {
+        "pinky": 0.0014,
+        "ring": 0.0003,
+        "middle": 0.0016,
+        "index": 0.0001,
+        "thumb": 0.0007
+      },
+      "dbend_r2": 0.0008110272439159516,
+      "dpressure_r2_par_region": {
+        "pinky": 0.0002,
+        "ring": -0.0001,
+        "middle": -0.0001,
+        "index": 0.0002,
+        "thumb": 0.0013,
+        "palm": -0.0002
+      },
+      "dpressure_r2": 0.0002244895660554099,
+      "camera_r2": {
+        "dy": 0.001,
+        "dx": -0.0018,
+        "|shift|": 0.0114,
+        "|Δpixel|": 0.0275
+      },
+      "contact_onset_auroc_par_region": {
+        "pinky": 0.4607,
+        "ring": 0.477,
+        "middle": 0.4882,
+        "index": 0.5012,
+        "thumb": 0.4903,
+        "palm": 0.4795
+      },
+      "contact_onset_auroc": 0.4828250252335593,
+      "contact_offset_auroc_par_region": {
+        "pinky": 0.4693,
+        "ring": 0.4795,
+        "middle": 0.4988,
+        "index": 0.4923,
+        "thumb": 0.4991,
+        "palm": 0.4696
+      },
+      "contact_offset_auroc": 0.48478141390865465,
+      "ratio_doigts_sur_camera": 0.0711737221855916
+    },
+    "f_t+1 - f_t (référence)": {
+      "dbend_r2_par_doigt": {
+        "pinky": -0.0118,
+        "ring": -0.0182,
+        "middle": -0.0129,
+        "index": -0.0095,
+        "thumb": -0.0104
+      },
+      "dbend_r2": -0.012558374075567503,
+      "dpressure_r2_par_region": {
+        "pinky": -0.0105,
+        "ring": -0.0117,
+        "middle": -0.0057,
+        "index": -0.0107,
+        "thumb": -0.0105,
+        "palm": -0.0208
+      },
+      "dpressure_r2": -0.011648634443567951,
+      "camera_r2": {
+        "dy": -0.0081,
+        "dx": -0.0019,
+        "|shift|": -0.0026,
+        "|Δpixel|": -0.0057
+      },
+      "contact_onset_auroc_par_region": {
+        "pinky": 0.4949,
+        "ring": 0.5091,
+        "middle": 0.4983,
+        "index": 0.5141,
+        "thumb": 0.4938,
+        "palm": 0.4891
+      },
+      "contact_onset_auroc": 0.49987963029733407,
+      "contact_offset_auroc_par_region": {
+        "pinky": 0.4787,
+        "ring": 0.4752,
+        "middle": 0.4946,
+        "index": 0.4911,
+        "thumb": 0.4913,
+        "palm": 0.4986
+      },
+      "contact_offset_auroc": 0.4882586099896556,
+      "ratio_doigts_sur_camera": -12.558374075567503
+    }
+  },
+  "dictionnaire": {
+    "eta_squared": {
+      "dbend_par_doigt": {
+        "pinky": 0.0025,
+        "ring": 0.0025,
+        "middle": 0.0045,
+        "index": 0.0017,
+        "thumb": 0.0037
+      },
+      "dbend_total": 0.004551252233375008,
+      "camera_shift": 0.014246160809986568,
+      "pixel_change": 0.03266901527186153
+    },
+    "nmi": {
+      "flexion_totale (ferme/immobile/ouvre)": 0.004,
+      "contact (rien/début/fin/les deux)": 0.0016,
+      "camera (quartiles)": 0.0117,
+      "flexion_pinky": 0.0008,
+      "flexion_ring": 0.0024,
+      "flexion_middle": 0.003,
+      "flexion_index": 0.0033,
+      "flexion_thumb": 0.0021
+    },
+    "entropie_codes_bits": 1.3718230486084892,
+    "codes_utilises": 5,
+    "codebook_size": 8
+  },
+  "interventions": {
+    "image_entropie_energie": 0.9661158919334412,
+    "image_part_top10_patchs": 0.22679707407951355,
+    "image_corr_energie_mouvement": 0.3420279622077942,
+    "controlabilite_visuelle": 0.007962167263031006,
+    "rang_code_infere_pixels": {
+      "moyen": 4.6015625,
+      "top1": 0.1083984375,
+      "hasard": 4.5
+    }
+  },
+  "attention": {
+    "couche_0": {
+      "entropy": 0.9970772862434387,
+      "top10": 0.13093778491020203,
+      "motion_corr": 0.024309877306222916
+    },
+    "couche_1": {
+      "entropy": 0.9923093914985657,
+      "top10": 0.15676316618919373,
+      "motion_corr": 0.13845862448215485
+    },
+    "couche_2": {
+      "entropy": 0.9818801879882812,
+      "top10": 0.19152550399303436,
+      "motion_corr": 0.04197486862540245
+    },
+    "couche_3": {
+      "entropy": 0.9836700558662415,
+      "top10": 0.18487679958343506,
+      "motion_corr": 0.15391075611114502
+    },
+    "couche_4": {
+      "entropy": 0.9969555139541626,
+      "top10": 0.13353502750396729,
+      "motion_corr": 0.08214157819747925
+    },
+    "couche_5": {
+      "entropy": 0.9992350935935974,
+      "top10": 0.11480682343244553,
+      "motion_corr": 0.052792541682720184
+    },
+    "couche_6": {
+      "entropy": 0.9993040561676025,
+      "top10": 0.11416271328926086,
+      "motion_corr": 0.04664396494626999
+    },
+    "couche_7": {
+      "entropy": 0.9998510479927063,
+      "top10": 0.10628746449947357,
+      "motion_corr": -0.025857342407107353
+    },
+    "couche_8": {
+      "entropy": 0.9998260140419006,
+      "top10": 0.10718384385108948,
+      "motion_corr": 0.05604500323534012
+    },
+    "couche_9": {
+      "entropy": 0.9998944997787476,
+      "top10": 0.10539527237415314,
+      "motion_corr": 0.014103088527917862
+    },
+    "couche_10": {
+      "entropy": 0.9999566674232483,
+      "top10": 0.1034218892455101,
+      "motion_corr": -0.04440181329846382
+    },
+    "couche_11": {
+      "entropy": 0.9999140501022339,
+      "top10": 0.10471993684768677,
+      "motion_corr": 0.07983751595020294
+    },
+    "couche_12": {
+      "entropy": 0.9999613761901855,
+      "top10": 0.103189617395401,
+      "motion_corr": -0.022983018308877945
+    },
+    "couche_13": {
+      "entropy": 0.9999771118164062,
+      "top10": 0.10246847569942474,
+      "motion_corr": -0.06544962525367737
+    },
+    "couche_14": {
+      "entropy": 0.9999852776527405,
+      "top10": 0.1020076647400856,
+      "motion_corr": 0.05678345263004303
+    },
+    "couche_15": {
+      "entropy": 0.9999855756759644,
+      "top10": 0.10197174549102783,
+      "motion_corr": 0.012352600693702698
+    },
+    "couche_16": {
+      "entropy": 0.9999792575836182,
+      "top10": 0.10224147140979767,
+      "motion_corr": 0.04579474404454231
+    },
+    "couche_17": {
+      "entropy": 0.9999938011169434,
+      "top10": 0.1013101115822792,
+      "motion_corr": 0.00274799857288599
+    }
+  },
+  "cycle_consistance": {
+    "erreur_origine": 0.01863650232553482,
+    "erreur_cycle": 0.018636923283338547,
+    "erreur_hasard": 0.018635030835866928,
+    "psnr_origine": 17.29635592156647,
+    "psnr_cycle": 17.296257825054923,
+    "psnr_hasard": 17.296698842712487,
+    "hausse_erreur": 4.209578037261963e-07,
+    "hausse_relative": NaN,
+    "accord_des_codes": 0.7119140625,
+    "accord_des_codes_hasard": 0.4796714782714844
+  }
+}
