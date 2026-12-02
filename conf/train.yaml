@@ -29,7 +29,7 @@ lightning_module:
   codebook_replace_freq: 0.05
   metrics: ${metrics}
   compute_metrics_every_n_steps: ${trainer.log_every_n_steps}
-  commit_loss_weight: 10.0
+  commit_loss_weight: 1.0
   perceptual_loss_weight: 0.01
   cycle_consistency_batches: 8     # validation batches for the A -> B -> A cycle test (val/cycle/*), 0 disables
 
