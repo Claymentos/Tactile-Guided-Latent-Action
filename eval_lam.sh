@@ -3,7 +3,7 @@
 #SBATCH --output=logs/eval_lam.%A_%a.out
 #SBATCH --error=logs/eval_lam.%A_%a.err
 
-#SBATCH -A uli@h100
+#SBATCH -A iyg@h100
 #SBATCH -C h100
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:1
