@@ -34,20 +34,25 @@ class SpatialTemporalLayer(nn.Module):
     (80 patchs + 1 readout), D=512.
     """
 
-    def __init__(self, model_dim, num_spatial_heads, num_temporal_heads, dropout, is_causal):
+    def __init__(self, model_dim, num_spatial_heads, num_temporal_heads, dropout, is_causal, use_spatial_attention=True):
         super().__init__()
         self.is_causal = is_causal  # True : un token de la frame t ne voit que les frames <= t
+        # False : le sous-bloc 1 est sauté (spatial_attention et norm1 ne sont pas créés), chaque token ne voit que le
+        # MÊME patch aux autres frames
+        self.use_spatial_attention = use_spatial_attention
         # nn.MultiheadAttention calcule softmax(Q K^T / sqrt(d)) V sur l'axe 1 de son entrée ; batch_first=True signifie
         # que l'entrée est (lot, séquence, D). Q, K, V sont des projections apprises de D -> D, découpées en
         # num_heads têtes de D / num_heads dimensions (512 / 8 = 64). Le dropout s'applique aux poids d'attention.
         self.temporal_attention = nn.MultiheadAttention(model_dim, num_temporal_heads, dropout=dropout, batch_first=True)
-        self.spatial_attention = nn.MultiheadAttention(model_dim, num_spatial_heads, dropout=dropout, batch_first=True)
+        if use_spatial_attention:
+            self.spatial_attention = nn.MultiheadAttention(model_dim, num_spatial_heads, dropout=dropout, batch_first=True)
         # MLP par token : D -> 4D -> D (512 -> 2048 -> 512) avec ReLU et dropout
         self.feed_forward = FeedForward(model_dim, 4*model_dim, dropout=dropout)
 
         # Une LayerNorm avant chaque sous-bloc (pre-norm). Note : ce n'est pas la normalisation QK de Genie, mais une
         # normalisation classique de chaque token (moyenne 0, variance 1 sur ses D valeurs, puis échelle et biais appris).
-        self.norm1 = nn.LayerNorm(model_dim)          # Genie uses QK normalization
+        if use_spatial_attention:
+            self.norm1 = nn.LayerNorm(model_dim)      # Genie uses QK normalization
         self.norm2 = nn.LayerNorm(model_dim)
         self.norm3 = nn.LayerNorm(model_dim)
 
@@ -65,15 +70,16 @@ class SpatialTemporalLayer(nn.Module):
         # On range (clip, frame) dans l'axe "lot" pour que l'attention se fasse sur l'axe des patchs :
         # 10 séquences indépendantes de 81 tokens. Une frame ne voit pas les autres frames ici.
         x = rearrange(x, 'b t p f -> (b t) p f')                                        # (10, 81, 512)
-        # Même réarrangement pour le masque : un masque de 81 booléens par (clip, frame)
-        attention_mask = rearrange(attention_mask, 'b t p -> (b t) p') if attention_mask is not None else None   # (10, 81)
-        x_norm = self.norm1(x)                                                          # pre-norm, (10, 81, 512)
-        # Self-attention : query = key = value = x_norm. Pour chaque token i : poids a_ij = softmax_j(q_i.k_j / sqrt(64))
-        # sur les 81 tokens j de la frame (par tête), puis sortie_i = somme_j a_ij v_j, têtes concaténées et projetées.
-        # key_padding_mask : les tokens j à True reçoivent un score -inf, donc un poids 0 (personne ne les écoute).
-        # [0] : la sortie ; need_weights=False évite de renvoyer (et calculer) la carte d'attention.
-        attn_output = self.spatial_attention(x_norm, x_norm, x_norm, need_weights=False, key_padding_mask=attention_mask)[0]   # (10, 81, 512)
-        x = x + attn_output                                                             # résiduel : on ajoute l'info reçue
+        if self.use_spatial_attention:
+            # Même réarrangement pour le masque : un masque de 81 booléens par (clip, frame)
+            attention_mask = rearrange(attention_mask, 'b t p -> (b t) p') if attention_mask is not None else None   # (10, 81)
+            x_norm = self.norm1(x)                                                          # pre-norm, (10, 81, 512)
+            # Self-attention : query = key = value = x_norm. Pour chaque token i : poids a_ij = softmax_j(q_i.k_j / sqrt(64))
+            # sur les 81 tokens j de la frame (par tête), puis sortie_i = somme_j a_ij v_j, têtes concaténées et projetées.
+            # key_padding_mask : les tokens j à True reçoivent un score -inf, donc un poids 0 (personne ne les écoute).
+            # [0] : la sortie ; need_weights=False évite de renvoyer (et calculer) la carte d'attention.
+            attn_output = self.spatial_attention(x_norm, x_norm, x_norm, need_weights=False, key_padding_mask=attention_mask)[0]   # (10, 81, 512)
+            x = x + attn_output                                                             # résiduel : on ajoute l'info reçue
 
         # ---------- 2. Attention temporelle : un même patch échange de l'information à travers les frames ----------
         # On range (clip, patch) dans l'axe "lot" pour que l'attention se fasse sur l'axe du temps :
@@ -129,7 +135,8 @@ class STTransformer(nn.Module):
                  max_seq_len=32,
                  add_readout_token=False,
                  is_causal=True,
-                 use_spatial_pos_embedding=True):
+                 use_spatial_pos_embedding=True,
+                 use_spatial_attention=True):
         super().__init__()
         # image_size et patch_size acceptent un entier (carré) ou un couple (hauteur, largeur)
         image_height, image_width = (image_size, image_size) if isinstance(image_size, int) else tuple(image_size)   # (128, 160)
@@ -154,6 +161,10 @@ class STTransformer(nn.Module):
         # patchs ; l'action dit alors « ce qui change » sans « où ». Le readout, créé à zéro, perd la ligne de la table
         # qui le distinguait des patchs : il reçoit à la place un vecteur appris.
         self.use_spatial_pos_embedding = use_spatial_pos_embedding
+        # use_spatial_attention=False (encodeur) : les patchs d'une frame n'échangent plus rien, le token de sortie d'un
+        # patch ne dépend que de ce patch au fil des frames. Le readout ne reçoit alors plus rien des patchs : à utiliser
+        # avec une action par patch (LAM.action_per_patch).
+        self.use_spatial_attention = use_spatial_attention
         if use_spatial_pos_embedding:
             self.spatial_pos_embedding = nn.Embedding(num_patches, model_dim)           # (81, 512)
         elif add_readout_token:
@@ -166,7 +177,8 @@ class STTransformer(nn.Module):
                                                           num_spatial_heads,
                                                           num_temporal_heads,
                                                           dropout,
-                                                          is_causal=is_causal) for _ in range(n_layer)]),
+                                                          is_causal=is_causal,
+                                                          use_spatial_attention=use_spatial_attention) for _ in range(n_layer)]),
             # LayerNorm finale : nécessaire en pre-norm, car la sortie de la dernière couche n'est pas normalisée
             final_norm = nn.LayerNorm(model_dim),
         ))
@@ -176,7 +188,8 @@ class STTransformer(nn.Module):
         '''
         arguments:
         x: torch.Tensor, shape (batch_size, seq_len, num_patches, model_dim)
-        actions: torch.Tensor (batch_size, seq_len, model_dim) ou None, une action par frame (usage décodeur)
+        actions: torch.Tensor ou None (usage décodeur) : (batch_size, seq_len, model_dim) une action par frame, ou
+                 (batch_size, seq_len, num_patches, model_dim) une action par patch
         registers: torch.Tensor (batch_size, seq_len, num_registers, model_dim) ou None, tokens supplémentaires placés
                    avant les patchs (sans embedding de position)
         attention_mask: torch.BoolTensor (batch_size, seq_len, num_registers + num_patches) ou None, True = ignoré ;
@@ -195,10 +208,12 @@ class STTransformer(nn.Module):
             # Le masque reçoit une colonne False pour le readout : il n'est jamais masqué
             attention_mask = torch.cat([attention_mask, torch.zeros((b, t, 1), dtype=torch.bool, device=x.device)], dim=-1) if attention_mask is not None else None   # (2, 5, 81)
         elif actions is not None:
-            # Décodeur : la même action (vecteur de D) est ajoutée à tous les patchs de sa frame, pour conditionner la
-            # prédiction de la frame suivante. Ici T vaut le nombre de transitions (4) et p le nombre de patchs (80).
-            actions = actions.unsqueeze(2)                                              # (2, 4, 512) -> (2, 4, 1, 512)
-            actions = actions.repeat(1, 1, p, 1)                                        # (2, 4, 80, 512)
+            # Décodeur : l'action conditionne la prédiction de la frame suivante. Ici T vaut le nombre de transitions (4)
+            # et p le nombre de patchs (80).
+            if actions.dim() == 3:
+                # Une action par frame : le même vecteur est ajouté à tous les patchs de sa frame (par diffusion)
+                actions = actions.unsqueeze(2)                                          # (2, 4, 512) -> (2, 4, 1, 512)
+            # Une action par patch (2, 4, 80, 512) : chaque patch reçoit la sienne
             x = x + actions                                                             # (2, 4, 80, 512)
 
         # Relecture des dimensions : p inclut maintenant le readout (81) dans l'encodeur
@@ -313,9 +328,9 @@ class Transformer(nn.Module):
         b, t, p, f = x.shape
 
         if actions is not None:
-            actions = actions.unsqueeze(2)
-            actions = actions.repeat(1, 1, p, 1)
-            x = x + actions
+            if actions.dim() == 3:              # une action par frame (B, T, D) : diffusée sur tous les patchs
+                actions = actions.unsqueeze(2)
+            x = x + actions                     # une action par patch (B, T, P, D) : ajoutée patch à patch
 
         b, t, p, f = x.shape
         

@@ -23,6 +23,16 @@ Les actions sont calculées sur un split d'EgoTouch (vidéo seule, comme à l'in
 
 Exécuter sur le run A (tactile_target=false) et le run B (true) et comparer les summary.json.
 
+Une action par patch (LAM.action_per_patch) : chaque transition a P codes au lieu d'un seul. L'évaluation devient :
+  - sondes          z = moyenne des actions continues des P patchs ; le code one-hot est remplacé par l'histogramme des
+                    codes de la transition (part des patchs qui portent chaque code).
+  - dictionnaire    chaque patch est un échantillon : son code, le changement de son propre patch (patch_change), et
+                    les quantités de sa transition (flexion, contact, caméra). n compte donc des patchs.
+  - interventions   « décoder avec le code k » = mettre le code k sur tous les patchs. Le rang du code inféré est calculé
+                    patch par patch, sur l'erreur de ce patch.
+  - attention       sautée : le readout ne porte plus l'action.
+  - code_maps.png   la carte des codes de chaque transition, à côté du changement réel.
+
 Usage :
     python eval_lam.py --checkpoint <run>/checkpoints/epoch=X-step=Y.ckpt \
         [--config <run>/checkpoints/model_config.yaml] [--data-path /chemin/egotouch/data] [--split val] \
@@ -87,15 +97,20 @@ def build_loader(config, args):
 # ----------------------------------------------------------------------------------------------------------------------
 
 def encode(model, images):
-    """Comme TactileLAM.forward (registres jamais masqués) : features, actions continues et quantifiées, codes."""
+    """Comme TactileLAM.forward (registres jamais masqués) : features, actions continues et quantifiées, codes.
+    readout, tokens : (B, T-1, D) et indices (B, T-1) ; avec une action par patch : (B, T-1, P, D) et (B, T-1, P)."""
     features = model.feature_extractor(images)                                        # (B, T, P, D)
     B, T, P, _ = features.shape
     R = model.num_register_tokens
     registers = repeat(model.register_tokens, '1 n d -> b t n d', b=B, t=T) if R else None
     attention_mask = torch.zeros((B, T, R + P), dtype=torch.bool, device=images.device)
     logits, readout = model.encode(features, registers=registers, attention_mask=attention_mask)
-    readout = readout[:, 1:]                                                          # (B, T-1, D)
-    tokens, indices, _ = model.vq.quantize(readout)
+    if hasattr(model, 'quantize_actions'):                                            # LAM : action par transition ou par patch
+        tokens, indices, _ = model.quantize_actions(logits, readout)
+        readout = model.action_latents(logits, readout)                               # (B, T-1, D) ou (B, T-1, P, D)
+    else:
+        readout = readout[:, 1:]                                                      # (B, T-1, D)
+        tokens, indices, _ = model.vq.quantize(readout)
     register_readouts = logits[:, 1:, :R] if R else None
     return dict(features=features, readout=readout, tokens=tokens, indices=indices,
                 register_readouts=register_readouts, attention_mask=attention_mask)
@@ -295,10 +310,11 @@ def ternary(x, tau):
 def collect(model, loader, camera, args, device, patch_size):
     K = model.vq.codebook_size
     has_tactile = hasattr(model, 'predict_tactile')                                  # False : LAM sans tête tactile
+    per_patch = getattr(model, 'action_per_patch', False)                            # une action par patch : codes (B, T-1, P)
     codebook = model.vq.dequantize(torch.arange(K, device=device)[None])[0]          # (K, D)
     attention = None
     records = {k: [] for k in ('z', 'code', 'feat_diff', 'dbend', 'dpressure', 'onset', 'offset', 'shift',
-                               'pixel_change', 'episode')}
+                               'pixel_change', 'episode', 'patch_code', 'patch_change')}
     inter = {k: [] for k in ('energy_entropy', 'energy_top10', 'energy_motion_corr', 'visual_std', 'real_change',
                              'tactile_std', 'pixel_rank', 'bend_rank', 'bend_err_inferred', 'bend_err_best')}
     attn = {}
@@ -314,18 +330,27 @@ def collect(model, loader, camera, args, device, patch_size):
         run_interventions = batch_idx < args.intervention_batches
 
         with autocast:
-            if attention is None:
+            if attention is None and not per_patch:                                  # par patch : le readout ne porte pas l'action
                 num_patches = model.feature_extractor(images[:1, :1]).shape[2]
                 attention = ReadoutAttention(model.encoder, model.num_register_tokens, num_patches)
-            attention.enabled = run_interventions
+            if attention is not None:
+                attention.enabled = run_interventions
             enc = encode(model, images)
-            attention.enabled = False
+            if attention is not None:
+                attention.enabled = False
 
         # ---- actions et quantités observées, pour chaque transition
         dbend, dpressure, onset, offset = tactile_quantities(tactile)
         motion = patch_map((images[:, 1:] - images[:, :-1]).abs(), patch_size)       # (B, T-1, P)
-        records['z'].append(enc['readout'].float().flatten(0, 1).cpu())
-        records['code'].append(enc['indices'].flatten().cpu())
+        if per_patch:
+            patch_codes = enc['indices'].flatten(0, 1)                                # (N, P)
+            records['z'].append(enc['readout'].float().mean(2).flatten(0, 1).cpu())   # moyenne des P actions continues
+            records['code'].append(patch_codes.mode(-1).values.cpu())                 # code majoritaire de la transition
+            records['patch_code'].append(patch_codes.cpu())
+            records['patch_change'].append(motion.flatten(0, 1).cpu())                # (N, P) changement de chaque patch
+        else:
+            records['z'].append(enc['readout'].float().flatten(0, 1).cpu())
+            records['code'].append(enc['indices'].flatten().cpu())
         records['feat_diff'].append((enc['features'][:, 1:] - enc['features'][:, :-1]).float().mean(2).flatten(0, 1).cpu())
         records['dbend'].append(dbend.flatten(0, 1).flatten(1).cpu())                # (N, 10) gant x doigt
         records['dpressure'].append(dpressure.flatten(0, 1).flatten(1).cpu())        # (N, 12)
@@ -339,14 +364,15 @@ def collect(model, loader, camera, args, device, patch_size):
             continue
 
         # ---- attention du readout : frame t (1..T-1) -> patchs, comparée au mouvement t-1 -> t
-        for layer, maps in attention.maps.items():
+        for layer, maps in (attention.maps.items() if attention is not None else ()):
             maps = maps.unflatten(0, (B, T))[:, 1:].flatten(0, 1)                    # (N, P)
             ent, top = concentration(maps)
             corr = pearson(maps, motion.flatten(0, 1))
             for name, value in (('entropy', ent), ('top10', top), ('motion_corr', corr)):
                 attn.setdefault(layer, {}).setdefault(name, []).append(value.cpu())
 
-        # ---- interventions : décodage avec chacun des K codes
+        # ---- interventions : décodage avec chacun des K codes (par patch : le code k sur tous les patchs, le décodeur
+        #      diffuse une action (B, T-1, D) sur les P patchs)
         target = images[:, 1:].float()
         s1 = s2 = 0.0
         pixel_err, bend_pred = [], []
@@ -356,7 +382,10 @@ def collect(model, loader, camera, args, device, patch_size):
                 video, _ = decode(model, enc, images, tokens)
                 video = video.float()
                 s1, s2 = s1 + video, s2 + video ** 2
-                pixel_err.append(((video - target) ** 2).mean((-3, -2, -1)))         # (B, T-1)
+                if per_patch:
+                    pixel_err.append(patch_map((video - target) ** 2, patch_size))   # (B, T-1, P) erreur de chaque patch
+                else:
+                    pixel_err.append(((video - target) ** 2).mean((-3, -2, -1)))     # (B, T-1)
                 if has_tactile:
                     bend_pred.append(predict_bend(model, enc, tactile, tokens))      # (B, T-1, 2, 5)
                 if batch_idx == 0:
@@ -366,7 +395,7 @@ def collect(model, loader, camera, args, device, patch_size):
                 cyc = cycle_consistency(model, images, images[partner_indices(metadata['episode']).to(device)])
                 for k in cycle:
                     cycle[k].append(cyc[k].float().flatten().cpu())
-        pixel_err = torch.stack(pixel_err)                                           # (K, B, T-1)
+        pixel_err = torch.stack(pixel_err)                                           # (K, B, T-1) ou (K, B, T-1, P)
         variance = (s2 / K - (s1 / K) ** 2).clamp(min=0)                             # (B, T-1, 3, H, W)
         energy = patch_map(variance, patch_size).flatten(0, 1)                       # (N, P)
         ent, top = concentration(energy)
@@ -387,16 +416,21 @@ def collect(model, loader, camera, args, device, patch_size):
 
         if batch_idx == 0:
             n = min(args.num_visuals, B * (T - 1))
-            last4 = torch.stack([attention.maps[l] for l in range(max(0, len(attention.maps) - 4), len(attention.maps))]).mean(0)
-            last4 = last4.unflatten(0, (B, T))[:, 1:].flatten(0, 1)
             visuals = dict(codes=visuals, frames_t=images[:, :-1].flatten(0, 1)[:n].float().cpu(),
                            frames_t1=target.flatten(0, 1)[:n].cpu(), inferred=inferred_video.float().flatten(0, 1)[:n].cpu(),
-                           motion=motion.flatten(0, 1)[:n].cpu(), energy=energy[:n].cpu(), attention=last4[:n].float().cpu(),
-                           indices=idx.flatten()[:n].cpu())
+                           motion=motion.flatten(0, 1)[:n].cpu(), energy=energy[:n].cpu())
+            if per_patch:
+                visuals['code_maps'] = idx.flatten(0, 1)[:n].cpu()                   # (n, P)
+                visuals['indices'] = visuals['code_maps'].mode(-1).values            # code majoritaire
+            else:
+                visuals['indices'] = idx.flatten()[:n].cpu()
+            if attention is not None and attention.maps:
+                last4 = torch.stack([attention.maps[l] for l in range(max(0, len(attention.maps) - 4), len(attention.maps))]).mean(0)
+                visuals['attention'] = last4.unflatten(0, (B, T))[:, 1:].flatten(0, 1)[:n].float().cpu()
 
     if attention is not None:
         attention.remove()
-    data = {k: (v if k == 'episode' else torch.cat(v).numpy()) for k, v in records.items()}
+    data = {k: (v if k == 'episode' else torch.cat(v).numpy()) for k, v in records.items() if k == 'episode' or v}
     data['codebook_size'] = K
     inter = {k: torch.cat(v).numpy() for k, v in inter.items() if v}
     if inter:
@@ -413,8 +447,11 @@ def collect(model, loader, camera, args, device, patch_size):
 def probes(data, num_folds):
     folds = episode_folds(np.array(data['episode']), num_folds)
     K = data['codebook_size']
-    inputs = {'z (action continue)': data['z'], 'code (one-hot)': np.eye(K)[data['code']],
-              'f_t+1 - f_t (référence)': data['feat_diff']}
+    if 'patch_code' in data:      # une action par patch : moyenne des actions, et part des patchs portant chaque code
+        inputs = {'z (moyenne des patchs)': data['z'], 'codes (histogramme patchs)': np.eye(K)[data['patch_code']].mean(1)}
+    else:
+        inputs = {'z (action continue)': data['z'], 'code (one-hot)': np.eye(K)[data['code']]}
+    inputs['f_t+1 - f_t (référence)'] = data['feat_diff']
     shift = data['shift']
     targets = {'dbend': data['dbend'], 'dpressure': data['dpressure'],
                'camera': np.concatenate([shift, np.linalg.norm(shift, axis=1, keepdims=True),
@@ -442,8 +479,14 @@ def probes(data, num_folds):
 
 
 def code_dictionary(data, out_dir):
-    codes = data['code']
     K = data['codebook_size']
+    if 'patch_code' in data:
+        # Une action par patch : chaque patch devient un échantillon, avec son code, le changement de son propre patch,
+        # et les quantités de sa transition (répétées P fois)
+        P = data['patch_code'].shape[1]
+        data = dict({k: np.repeat(data[k], P, axis=0) for k in ('dbend', 'onset', 'offset', 'shift', 'pixel_change')},
+                    code=data['patch_code'].reshape(-1), patch_change=data['patch_change'].reshape(-1))
+    codes = data['code']
     dbend = data['dbend'].reshape(-1, 2, 5).mean(1)                                   # moyenne des deux gants
     shift = np.linalg.norm(data['shift'], axis=1)
     finger_onset = data['onset'].reshape(-1, 2, 6)[..., :5].any((1, 2))
@@ -457,6 +500,8 @@ def code_dictionary(data, out_dir):
             row.update(abs_dbend=float(np.abs(dbend[sel]).mean()), onset_doigts=float(finger_onset[sel].mean()),
                        offset_doigts=float(finger_offset[sel].mean()), onset_paume=float(data['onset'].reshape(-1, 2, 6)[sel, :, 5].any(1).mean()),
                        camera_shift=float(shift[sel].mean()), pixel_change=float(data['pixel_change'][sel].mean()))
+            if 'patch_change' in data:
+                row.update(patch_change=float(data['patch_change'][sel].mean()))
         rows.append(row)
     with open(out_dir / 'code_dictionary.csv', 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(max(rows, key=len)))
@@ -468,6 +513,8 @@ def code_dictionary(data, out_dir):
                dbend_total=float(eta_squared(dbend.sum(1, keepdims=True), codes)[0]),
                camera_shift=float(eta_squared(shift[:, None], codes)[0]),
                pixel_change=float(eta_squared(data['pixel_change'][:, None], codes)[0]))
+    if 'patch_change' in data:
+        eta['patch_change'] = float(eta_squared(data['patch_change'][:, None], codes)[0])
     # NMI entre le code et des événements discrets
     tau = 0.5 * dbend.std(0)
     events = {'flexion_totale (ferme/immobile/ouvre)': ternary(dbend.sum(1), 0.5 * dbend.sum(1).std()),
@@ -534,7 +581,7 @@ def figures(data, visuals, attn, out_dir, grid, seed=0):
     dbend = data['dbend'][sel].reshape(-1, 2, 5).mean(1).sum(1)
     shift = np.linalg.norm(data['shift'][sel], axis=1)
     contact = (data['onset'][sel].any(1).astype(int) + 2 * data['offset'][sel].any(1).astype(int))
-    panels = [('code', data['code'][sel], 'tab10'), ('Δflexion totale', dbend, 'coolwarm'),
+    panels = [('code majoritaire' if 'patch_code' in data else 'code', data['code'][sel], 'tab10'), ('Δflexion totale', dbend, 'coolwarm'),
               ('|mouvement caméra| (px)', shift, 'viridis'), ('contact : 0 rien, 1 début, 2 fin, 3 les deux', contact, 'tab10')]
     fig, axes = plt.subplots(1, 4, figsize=(22, 5))
     for ax, (title, color, cmap) in zip(axes, panels):
@@ -576,19 +623,42 @@ def figures(data, visuals, attn, out_dir, grid, seed=0):
     fig.savefig(out_dir / 'interventions.png', dpi=110, bbox_inches='tight')
     plt.close(fig)
 
-    fig, axes = plt.subplots(n, 2, figsize=(6, 2.6 * n), squeeze=False)
-    for i in range(n):
-        size = visuals['frames_t1'][i].shape[-2:]
-        up = F.interpolate(visuals['attention'][i].reshape(1, 1, h, w), size=size, mode='nearest')[0, 0].numpy()
-        axes[i, 0].imshow(to_img(visuals['frames_t1'][i]))
-        axes[i, 1].imshow(to_img(visuals['frames_t1'][i]))
-        axes[i, 1].imshow(up, cmap='magma', alpha=0.6)
-        for j in range(2):
-            axes[i, j].set_xticks([]), axes[i, j].set_yticks([])
-    axes[0, 0].set_title('frame t')
-    axes[0, 1].set_title('attention du readout (4 dernières couches)')
-    fig.savefig(out_dir / 'readout_attention.png', dpi=110, bbox_inches='tight')
-    plt.close(fig)
+    if 'attention' in visuals:
+        fig, axes = plt.subplots(n, 2, figsize=(6, 2.6 * n), squeeze=False)
+        for i in range(n):
+            size = visuals['frames_t1'][i].shape[-2:]
+            up = F.interpolate(visuals['attention'][i].reshape(1, 1, h, w), size=size, mode='nearest')[0, 0].numpy()
+            axes[i, 0].imshow(to_img(visuals['frames_t1'][i]))
+            axes[i, 1].imshow(to_img(visuals['frames_t1'][i]))
+            axes[i, 1].imshow(up, cmap='magma', alpha=0.6)
+            for j in range(2):
+                axes[i, j].set_xticks([]), axes[i, j].set_yticks([])
+        axes[0, 0].set_title('frame t')
+        axes[0, 1].set_title('attention du readout (4 dernières couches)')
+        fig.savefig(out_dir / 'readout_attention.png', dpi=110, bbox_inches='tight')
+        plt.close(fig)
+
+    # ---- une action par patch : la carte des codes de chaque transition
+    if 'code_maps' in visuals:
+        K = data['codebook_size']
+        cmap = plt.get_cmap('tab10' if K <= 10 else 'tab20' if K <= 20 else 'nipy_spectral', K)
+        fig, axes = plt.subplots(n, 4, figsize=(12.5, 2.6 * n), squeeze=False)
+        titles = ['frame t', 'frame t+1', '|Δ| réel', 'code de chaque patch']
+        for i in range(n):
+            size = visuals['frames_t'][i].shape[-2:]
+            up = lambda m: F.interpolate(m.reshape(1, 1, h, w), size=size, mode='nearest')[0, 0].numpy()
+            axes[i, 0].imshow(to_img(visuals['frames_t'][i]))
+            axes[i, 1].imshow(to_img(visuals['frames_t1'][i]))
+            axes[i, 2].imshow(up(visuals['motion'][i]), cmap='magma')
+            im = axes[i, 3].imshow(visuals['code_maps'][i].reshape(h, w).numpy(), cmap=cmap, vmin=-0.5, vmax=K - 0.5,
+                                   interpolation='nearest', aspect='auto')
+            fig.colorbar(im, ax=axes[i, 3], ticks=range(K) if K <= 16 else None)
+            for j in range(4):
+                axes[i, j].set_xticks([]), axes[i, j].set_yticks([])
+                if i == 0:
+                    axes[i, j].set_title(titles[j])
+        fig.savefig(out_dir / 'code_maps.png', dpi=110, bbox_inches='tight')
+        plt.close(fig)
 
     # ---- la même transition décodée avec chacun des codes
     codes = visuals['codes']
@@ -597,7 +667,8 @@ def figures(data, visuals, attn, out_dir, grid, seed=0):
     axes[0].set_title('frame t')
     for k, img in enumerate(codes):
         axes[k + 1].imshow(to_img(img))
-        axes[k + 1].set_title(f'code {k}' + (' (inféré)' if k == int(visuals['indices'][0]) else ''))
+        marker = ' (majoritaire)' if 'code_maps' in visuals else ' (inféré)'
+        axes[k + 1].set_title(f'code {k}' + (marker if k == int(visuals['indices'][0]) else ''))
     for ax in axes:
         ax.set_xticks([]), ax.set_yticks([])
     fig.savefig(out_dir / 'decoded_per_code.png', dpi=110, bbox_inches='tight')
@@ -677,6 +748,7 @@ def main():
     _, dict_summary = code_dictionary(data, out_dir)
     summary = dict(checkpoint=str(args.checkpoint), split=args.split, modele=type(model).__name__,
                    tactile_target=getattr(model, 'tactile_target', None),
+                   action_par_patch=bool(getattr(model, 'action_per_patch', False)),
                    transitions=len(data['code']), episodes=len(set(data['episode'])),
                    copie={'dbend_abs_moyen': float(np.abs(data['dbend']).mean()),
                           'dbend_std_par_doigt': dict(zip(FINGERS, data['dbend'].reshape(-1, 2, 5).std(0).mean(0).round(4).tolist()))},
@@ -690,7 +762,7 @@ def main():
     figures(data, visuals, attn, out_dir, grid)
     print_summary(summary)
     print(f"\nrésultats dans {out_dir}/ : summary.json, code_dictionary.csv, embedding.png, interventions.png, "
-          f"readout_attention.png, decoded_per_code.png, attention_layers.png")
+          f"decoded_per_code.png, et selon le modèle readout_attention.png, attention_layers.png ou code_maps.png")
 
 
 if __name__ == '__main__':

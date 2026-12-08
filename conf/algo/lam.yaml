@@ -14,6 +14,7 @@ model:
     max_seq_len: 16
     add_readout_token: true
     use_spatial_pos_embedding: false  # false : l'encodeur ne voit pas où sont les patchs (l'action dit « quoi », pas « où »)
+    use_spatial_attention: true        # false : les patchs d'une frame ne se voient plus, chaque token ne suit que son patch au fil du temps (exige action_per_patch)
   decoder:
     _target_: lam.st.STTransformer
     model_dim: ${algo.feature_extractor.model.model_dim}
@@ -30,3 +31,4 @@ model:
   register_dropout_mean: 0.0
   register_dropout_std: 0.0
   recon_change_threshold: 0.03   # null : MSE sur toute l'image ; un nombre : MSE des seuls patchs dont |frame t+1 - frame t| moyen dépasse ce seuil (pixels dans [0, 1], extracteur identity)
+  action_per_patch: false           # true : une action par patch et par transition (le token de chaque patch est quantifié), au lieu d'une action par transition (readout)

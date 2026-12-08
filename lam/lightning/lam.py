@@ -417,7 +417,8 @@ class LAMTraining(L.LightningModule):
             idx = torch.randperm(action_tokens.shape[0])
             random_action_tokens = action_tokens[idx]
         else:
-            random_indices = torch.randint(0, self.model.vq.codebook_size, (batch.size(0), batch.size(1)-1), device=batch.device)
+            # Un code au hasard par action : (B, T-1), ou (B, T-1, P) avec une action par patch
+            random_indices = torch.randint(0, self.model.vq.codebook_size, action_tokens.shape[:-1], device=batch.device)
             random_action_tokens = self.model.vq.dequantize(random_indices)
 
         recon_features = self.model.decode(features[:, :-1], random_action_tokens)
@@ -445,11 +446,11 @@ class LAMTraining(L.LightningModule):
     def reconstruct_with_same_action(self, features, indices, action_tokens):
         if indices is not None:
             half_indices = indices[:indices.shape[0]//2]
-            duplicate_indices = half_indices.repeat((2, 1))
+            duplicate_indices = half_indices.repeat(2, *[1] * (half_indices.dim() - 1))     # (B, T-1) ou (B, T-1, P)
             action_tokens = self.model.vq.dequantize(duplicate_indices)
         else:
             half_action_tokens = action_tokens[:action_tokens.shape[0]//2]
-            duplicate_action_tokens = half_action_tokens.repeat((2, 1, 1))
+            duplicate_action_tokens = half_action_tokens.repeat(2, *[1] * (half_action_tokens.dim() - 1))
             action_tokens = duplicate_action_tokens
 
         recon_features = self.model.decode(features[:, :-1], action_tokens)

@@ -812,10 +812,16 @@ class LAM(nn.Module):
                  num_register_tokens=0,
                  register_dropout_mean=0.0,
                  register_dropout_std=0.0,
-                 recon_change_threshold=None):
+                 recon_change_threshold=None,
+                 action_per_patch=False):
         super().__init__()
         # None : MSE sur toute l'image ; sinon MSE des seuls patchs qui changent de plus que ce seuil entre t et t+1
         self.recon_change_threshold = recon_change_threshold
+        # False : une action par transition (le readout). True : une action par patch et par transition, le token de sortie
+        # de chaque patch est quantifié (même codebook pour tous) et le décodeur l'ajoute au patch de même position.
+        self.action_per_patch = action_per_patch
+        assert action_per_patch or getattr(encoder, 'use_spatial_attention', True), \
+            "encodeur sans attention spatiale : le readout ne reçoit rien des patchs, il faut action_per_patch=True"
         self.encoder = encoder                                  # STTransformer(add_readout_token=True) : vidéo -> actions continues
         self.decoder = decoder                                  # Transformer ou STTransformer : (frame t, action) -> frame t+1
         self.vq = vq                                            # quantificateur (VQ, NSVQ, FSQ...) : action continue -> code
@@ -872,12 +878,11 @@ class LAM(nn.Module):
         logits, readout = self.encode(features, registers=register_tokens, attention_mask=attention_mask)   # (2, 5, 81, 512), (2, 5, 512)
         # Avec l'attention causale, le readout de la frame t a vu les frames 0..t : il décrit la transition t-1 -> t.
         # Celui de la frame 0 n'a vu qu'une image, il ne décrit aucune transition : on le retire. Il reste T-1 = 4 actions.
-        readout = readout[:, 1:, :]                                                                                                             # Ignore the first action token, it doesn't represent any transition
-                                                                                                                                                # (2, 4, 512)
         # 4. Quantification : chaque action continue est remplacée par le code le plus proche du codebook.
         #    action_tokens (2, 4, 512) : les codes, avec gradient straight-through vers l'encodeur ; indices (2, 4) : leurs
-        #    numéros (0..7) ; commit_loss : rapproche les sorties de l'encodeur de leurs codes
-        action_tokens, indices, commit_loss = self.vq.quantize(readout)
+        #    numéros (0..7) ; commit_loss : rapproche les sorties de l'encodeur de leurs codes.
+        #    Avec action_per_patch : action_tokens (2, 4, 80, 512) et indices (2, 4, 80), une action par patch.
+        action_tokens, indices, commit_loss = self.quantize_actions(logits, readout)
 
         if register_tokens is not None:
             # Les registres de sortie de l'encodeur (frames 1..T-1) sont passés au décodeur, comme les actions
@@ -913,9 +918,36 @@ class LAM(nn.Module):
         # tokens (B, T, P, D) -> (tous les tokens de sortie, readouts (B, T, D))
         return self.encoder(x, registers=registers, attention_mask=attention_mask)
 
+    def action_latents(self, logits, readout):
+        '''
+        Sorties de l'encodeur -> actions continues des transitions, avant quantification. La frame 0 est retirée : elle
+        n'a vu qu'une image, elle ne décrit aucune transition.
+        logits: (B, T, R + P + 1, D) tous les tokens de sortie, dans l'ordre [registres, patchs, readout]
+        readout: (B, T, D)
+        returns: (B, T-1, D), ou (B, T-1, P, D) avec action_per_patch (le token de sortie de chaque patch)
+        '''
+        if not self.action_per_patch:
+            return readout[:, 1:]                                                       # (2, 4, 512)
+        return logits[:, 1:, self.num_register_tokens:-1]                               # (2, 4, 80, 512)
+
+    def quantize_actions(self, logits, readout):
+        '''
+        Sorties de l'encodeur -> actions quantifiées des transitions.
+        returns: action_tokens (B, T-1, D), indices (B, T-1), commit_loss ; avec action_per_patch : (B, T-1, P, D) et
+                 (B, T-1, P). Sans codebook (quantificateur continu), indices vaut None.
+        '''
+        latent = self.action_latents(logits, readout)
+        if not self.action_per_patch:
+            return self.vq.quantize(latent)
+        # Le quantificateur attend (lot, séquence, D) : les patchs sont rangés dans l'axe de la séquence, puis remis en place
+        B, T, P, D = latent.shape                                                       # (2, 4, 80, 512)
+        action_tokens, indices, commit_loss = self.vq.quantize(latent.reshape(B, T * P, D))        # (2, 320, 512), (2, 320)
+        action_tokens = action_tokens.reshape(B, T, P, D)
+        indices = indices.reshape(B, T, P) if indices is not None else None
+        return action_tokens, indices, commit_loss
 
     def decode(self, x, actions, registers=None, attention_mask=None):
-        # tokens des frames t (B, T-1, P, D) + actions (B, T-1, D) -> tokens prédits des frames t+1
+        # tokens des frames t (B, T-1, P, D) + actions (B, T-1, D) ou (B, T-1, P, D) -> tokens prédits des frames t+1
         return self.decoder(x, actions, registers=registers, attention_mask=attention_mask)
 
     def get_latent_actions(self, x):
@@ -923,14 +955,14 @@ class LAM(nn.Module):
         Inférence : les actions latentes d'une vidéo, sans décodeur ni loss.
         arguments:
         x: torch.Tensor, shape (batch_size, seq_len, channels, height, width)
-        returns: action_tokens (batch_size, seq_len - 1, D) les codes, indices (batch_size, seq_len - 1) leurs numéros
+        returns: action_tokens (batch_size, seq_len - 1, D) les codes, indices (batch_size, seq_len - 1) leurs numéros ;
+                 avec action_per_patch : (batch_size, seq_len - 1, P, D) et (batch_size, seq_len - 1, P)
         '''
         features = self.feature_extractor(x)                                            # Extract image features or simply patchfy and project if working in image space
 
-        # Sans registres ni masque ; on ne garde que les readouts
+        # Sans registres ni masque
         logits, readout = self.encode(features)
-        readout = readout[:, 1:, :]                                                 # Ignore the first action token, it doesn't represent any transition
-        action_tokens, indices, commit_loss = self.vq.quantize(readout)
+        action_tokens, indices, commit_loss = self.quantize_actions(logits, readout)
 
         return action_tokens, indices
 

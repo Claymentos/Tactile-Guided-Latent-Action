@@ -228,18 +228,23 @@ def _is_pixel_extractor(model):
 
 def _encode_features(model, features):
     """Encodeur + VQ sur une suite de features (B, T, P, D), registres jamais masqués (comme à l'évaluation).
-    Renvoie les actions quantifiées (B, T-1, D), leurs codes (B, T-1) et les registres de sortie (ou None)."""
+    Renvoie les actions quantifiées (B, T-1, D), leurs codes (B, T-1) et les registres de sortie (ou None) ; avec une
+    action par patch (LAM.action_per_patch) : (B, T-1, P, D) et (B, T-1, P)."""
     B, T, P, _ = features.shape
     R = model.num_register_tokens
     registers = model.register_tokens.expand(B, R, -1).unsqueeze(1).expand(B, T, R, -1) if R else None
     mask = torch.zeros((B, T, R + P), dtype=torch.bool, device=features.device)
     logits, readout = model.encode(features, registers=registers, attention_mask=mask)
-    tokens, indices, _ = model.vq.quantize(readout[:, 1:])
+    if hasattr(model, 'quantize_actions'):
+        tokens, indices, _ = model.quantize_actions(logits, readout)
+    else:
+        tokens, indices, _ = model.vq.quantize(readout[:, 1:])
     return tokens, indices, (logits[:, 1:, :R] if R else None)
 
 
 def _decode(model, features, tokens, registers):
-    """Décodeur : features des frames d'entrée (B, t, P, D) + une action par frame -> tokens prédits (B, t, P, D)."""
+    """Décodeur : features des frames d'entrée (B, t, P, D) + une action par frame (B, t, D) ou par patch (B, t, P, D)
+    -> tokens prédits (B, t, P, D)."""
     B, t, P, _ = features.shape
     R = model.num_register_tokens
     mask = torch.zeros((B, t, R + P), dtype=torch.bool, device=features.device)
@@ -276,7 +281,7 @@ def _random_tokens(model, tokens):
     """Actions tirées au hasard : codes uniformes du codebook, ou actions du batch permutées sans codebook."""
     if model.vq.get_codebook() is None:
         return tokens[torch.randperm(tokens.shape[0], device=tokens.device)]
-    indices = torch.randint(0, model.vq.codebook_size, tokens.shape[:2], device=tokens.device)
+    indices = torch.randint(0, model.vq.codebook_size, tokens.shape[:-1], device=tokens.device)    # un code par action
     return model.vq.dequantize(indices).to(tokens.dtype)
 
 
@@ -291,7 +296,7 @@ def cycle_consistency(model, images_a, images_b):
       4. prédiction de A (frames réelles t -> t+1, comme à l'entraînement) avec z_A, avec z_cycle, et avec des actions
          au hasard (référence : aucune information transférée)
     Renvoie, par clip (B,) : les trois erreurs, et l'accord des codes z_A / z_cycle (fraction des transitions où le code
-    ré-inféré est identique ; NaN sans codebook).
+    ré-inféré est identique, ou des patchs avec une action par patch ; NaN sans codebook).
     """
     features_a, features_b = model.feature_extractor(images_a), model.feature_extractor(images_b)
     tokens_a, indices_a, registers_a = _encode_features(model, features_a)
@@ -303,8 +308,9 @@ def cycle_consistency(model, images_a, images_b):
     context = features_a[:, :-1]
     errors = {name: _prediction_error(model, _decode(model, context, tokens.to(context.dtype), registers_a), images_a, features_a)
               for name, tokens in (('original', tokens_a), ('cycle', tokens_cycle), ('random', _random_tokens(model, tokens_a)))}
-    if indices_a is not None and indices_cycle is not None and indices_a.dim() == 2:
-        agreement = (indices_a == indices_cycle).float().mean(1)
+    per_patch = getattr(model, 'action_per_patch', False)                              # codes (B, T-1, P)
+    if indices_a is not None and indices_cycle is not None and (indices_a.dim() == 2 or per_patch):
+        agreement = (indices_a == indices_cycle).float().flatten(1).mean(1)
     else:
         agreement = torch.full_like(errors['original'], float('nan'))
     return dict(error_original=errors['original'], error_cycle=errors['cycle'], error_random=errors['random'],
@@ -368,7 +374,7 @@ class CycleConsistencyAccumulator:
                  agree[valid].sum(), valid.sum().double()]
         stats = torch.stack(stats)
         indices = output.get('indices_original')
-        if self.codebook_size and indices is not None and indices.dim() == 2:
+        if self.codebook_size and indices is not None and bool(valid.any()):          # accord défini : ce sont des codes
             stats = torch.cat([stats, torch.bincount(indices.flatten().long(), minlength=self.codebook_size).double()])
         self.stats = stats if self.stats is None else self.stats + stats
 
