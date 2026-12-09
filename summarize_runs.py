@@ -38,7 +38,7 @@ SETTINGS = [
     ("algo.model.action_per_patch", "action par patch"),
     ("algo.model.action_window", "fenêtre"),
     ("algo.model.recon_change_threshold", "seuil de loss"),
-    ("algo.quantization.vq.codebook_size", "codes"),
+    ("algo.quantization.vq.model.codebook_size", "codes"),
     ("trainer.max_steps", "max_steps"),
 ]
 
