@@ -9,6 +9,7 @@ Core interface script for configuring and initializing RLDS datasets.
 import copy
 import inspect
 import json
+import os
 from functools import partial
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -75,6 +76,28 @@ DATASET_FREQUENCY_MAP = {'fractal20220817_data': 3,
 
 
 # ruff: noqa: B006
+
+def _local_builder(name: str, data_dir: str):
+    """Builder tfds qui lit la copie locale <data_dir>/<nom>/<version>/ quand elle existe.
+
+    tfds.builder(name, data_dir=...) ne suffit pas : tensorflow_datasets >= 4.9.5 enregistre ses propres builders pour
+    les datasets Open X-Embodiment (module tfds.robotics, ex. fractal20220817_data) qui lisent sur gs://gresearch, ce
+    qui échoue sur un nœud de calcul sans internet. On lit donc directement le dossier téléchargé (version demandée par
+    « nom:version », sinon la plus récente), et on ne revient à tfds.builder que s'il n'existe pas.
+    """
+    base, _, version = name.partition(":")
+    root = os.path.join(data_dir, base)
+    if tf.io.gfile.isdir(root):
+        versions = [version] if version else sorted(
+            (v for v in tf.io.gfile.listdir(root) if tf.io.gfile.exists(os.path.join(root, v.rstrip("/"), "dataset_info.json"))),
+            key=lambda v: tuple(int(x) if x.isdigit() else 0 for x in v.rstrip("/").split(".")),
+        )
+        if versions:
+            builder_dir = os.path.join(root, versions[-1].rstrip("/"))
+            if tf.io.gfile.exists(os.path.join(builder_dir, "dataset_info.json")):
+                return tfds.builder_from_directory(builder_dir)
+    return tfds.builder(name, data_dir=data_dir)
+
 def make_dataset_from_rlds(
     name: str,
     data_dir: str,
@@ -240,7 +263,7 @@ def make_dataset_from_rlds(
 
         return traj
 
-    builder = tfds.builder(name, data_dir=data_dir)
+    builder = _local_builder(name, data_dir)
 
     # load or compute dataset statistics
     if isinstance(dataset_statistics, str):
