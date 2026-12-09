@@ -24,7 +24,9 @@ class RLDSModule(L.LightningDataModule):
     ):
         super().__init__()
         self.data_dir = data_dir
-        self.default_image_resolution = (3, image_size, image_size)
+        # image_size : un entier (image carrée) ou un couple (hauteur, largeur)
+        height, width = (image_size, image_size) if isinstance(image_size, int) else (int(s) for s in image_size)
+        self.default_image_resolution = (3, height, width)
         self.shuffle_buffer_size = shuffle_buffer_size
         self.episodic = episodic
         self.image_aug = image_aug

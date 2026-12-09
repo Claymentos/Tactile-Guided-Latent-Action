@@ -1,0 +1,73 @@
+# LAM sur Fractal (RT-1, "fractal20220817_data") au format RLDS. Même modèle et mêmes réglages que train.yaml (EgoTouch),
+# seul le chargement des données change.
+#
+#   sbatch -J lam_fractal -o logs/lam_fractal.%j.out -e logs/lam_fractal.%j.err train.sh --config-name train_fractal \
+#       data.data_module.data_dir=/chemin/vers/rlds trainer.logger.name=lam_fractal
+#
+# data_dir est le dossier qui contient fractal20220817_data/<version>/ (fichiers tfrecord + dataset_info.json). Il faut le
+# donner : sinon c'est celui de conf/data/rlds.yaml (ego4d_rlds) qui est pris, et Fractal n'y sera pas trouvé.
+# Dépendances en plus de celles d'EgoTouch : tensorflow, tensorflow_datasets, dlimp.
+
+defaults:
+  - algo: lam_spatial_decoder
+  - algo/quantization: vq
+  - algo/feature_extractor: identity
+  - algo/perceptual_regularizer: none
+  - data: rlds
+  - metrics: metrics
+  - _self_                  # last: the values below override the groups above
+
+checkpoint_path: null       # Set to resume a training run
+
+algo:
+  feature_extractor:
+    model:
+      image_size: [128, 160]       # les frames de Fractal sont en 256 x 320 (4:5) : réduites de moitié, 8 x 10 = 80 patchs de 16
+
+data:
+  data_module:
+    data_mix: fractal20220817_data
+    image_size: ${algo.feature_extractor.model.image_size}
+    skip_based_on_frequency: false # true : seulement 2 frames par clip (une transition), window_size ignoré
+    window_size: 5                 # 5 frames consécutives à 3 Hz (0,33 s entre deux frames) : 4 transitions par clip
+    load_proprioception: true      # exigé par le filtre de Fractal, qui retire les clips où le robot ne bouge pas
+    add_actions: false             # true : ajoute les actions réelles du robot au batch (inutiles à l'entraînement)
+    validation: true
+
+lightning_module:
+  _target_: lam.lightning.lam.LAMTraining
+  model: ${algo.model}
+  learning_rate: 1e-4
+  weight_decay: 1e-4
+  scheduler_max_steps: ${trainer.max_steps}
+  codebook_replace_freq: 0.05
+  metrics: ${metrics}
+  compute_metrics_every_n_steps: ${trainer.log_every_n_steps}
+  commit_loss_weight: 1.0
+  perceptual_loss_weight: 0.01
+  cycle_consistency_batches: 8     # validation batches for the A -> B -> A cycle test (val/cycle/*), 0 disables
+
+trainer:
+  _target_: lightning.Trainer
+  default_root_dir: ./runs
+  fast_dev_run: false
+  log_every_n_steps: 100
+  max_steps: 300_000
+  gradient_clip_val: 1.0
+  val_check_interval: 5_000        # en pas d'entraînement : un passage sur Fractal fait des dizaines de milliers de pas
+  limit_val_batches: 200           # le jeu de validation RLDS fait shuffle_buffer_size frames, on n'en lit qu'une partie
+  precision: bf16-mixed
+  logger:
+    _target_: lightning.pytorch.loggers.WandbLogger
+    name: lam_fractal
+    save_dir: ${trainer.default_root_dir}
+    mode: offline
+    project: LAM
+    resume: allow
+    save_code: true
+  callbacks:
+    - _target_: lightning.pytorch.callbacks.LearningRateMonitor
+      logging_interval: step
+    - _target_: lightning.pytorch.callbacks.ModelCheckpoint
+      every_n_train_steps: 5_000
+      save_last: true

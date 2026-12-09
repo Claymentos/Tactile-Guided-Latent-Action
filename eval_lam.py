@@ -23,7 +23,8 @@ Les actions sont calculées sur un split d'EgoTouch (vidéo seule, comme à l'in
 
 Exécuter sur le run A (tactile_target=false) et le run B (true) et comparer les summary.json.
 
-Une action par patch (LAM.action_per_patch) : chaque transition a P codes au lieu d'un seul. L'évaluation devient :
+Une action par patch (LAM.action_per_patch) : chaque transition a P codes au lieu d'un seul (ou G, un par fenêtre de
+patchs avec action_window ; « patch » se lit alors « fenêtre » ci-dessous). L'évaluation devient :
   - sondes          z = moyenne des actions continues des P patchs ; le code one-hot est remplacé par l'histogramme des
                     codes de la transition (part des patchs qui portent chaque code).
   - dictionnaire    chaque patch est un échantillon : son code, le changement de son propre patch (patch_change), et
@@ -347,7 +348,7 @@ def collect(model, loader, camera, args, device, patch_size):
             records['z'].append(enc['readout'].float().mean(2).flatten(0, 1).cpu())   # moyenne des P actions continues
             records['code'].append(patch_codes.mode(-1).values.cpu())                 # code majoritaire de la transition
             records['patch_code'].append(patch_codes.cpu())
-            records['patch_change'].append(motion.flatten(0, 1).cpu())                # (N, P) changement de chaque patch
+            records['patch_change'].append(model.patches_to_windows(motion).flatten(0, 1).cpu())   # (N, G) changement de chaque patch (ou fenêtre)
         else:
             records['z'].append(enc['readout'].float().flatten(0, 1).cpu())
             records['code'].append(enc['indices'].flatten().cpu())
@@ -383,7 +384,7 @@ def collect(model, loader, camera, args, device, patch_size):
                 video = video.float()
                 s1, s2 = s1 + video, s2 + video ** 2
                 if per_patch:
-                    pixel_err.append(patch_map((video - target) ** 2, patch_size))   # (B, T-1, P) erreur de chaque patch
+                    pixel_err.append(model.patches_to_windows(patch_map((video - target) ** 2, patch_size)))   # (B, T-1, G) erreur de chaque patch (ou fenêtre)
                 else:
                     pixel_err.append(((video - target) ** 2).mean((-3, -2, -1)))     # (B, T-1)
                 if has_tactile:
@@ -420,7 +421,8 @@ def collect(model, loader, camera, args, device, patch_size):
                            frames_t1=target.flatten(0, 1)[:n].cpu(), inferred=inferred_video.float().flatten(0, 1)[:n].cpu(),
                            motion=motion.flatten(0, 1)[:n].cpu(), energy=energy[:n].cpu())
             if per_patch:
-                visuals['code_maps'] = idx.flatten(0, 1)[:n].cpu()                   # (n, P)
+                visuals['code_maps'] = idx.flatten(0, 1)[:n].cpu()                   # (n, G)
+                visuals['code_grid'] = model.window_grid                             # (8, 10) par patch, (4, 5) en fenêtres 2 x 2
                 visuals['indices'] = visuals['code_maps'].mode(-1).values            # code majoritaire
             else:
                 visuals['indices'] = idx.flatten()[:n].cpu()
@@ -650,7 +652,7 @@ def figures(data, visuals, attn, out_dir, grid, seed=0):
             axes[i, 0].imshow(to_img(visuals['frames_t'][i]))
             axes[i, 1].imshow(to_img(visuals['frames_t1'][i]))
             axes[i, 2].imshow(up(visuals['motion'][i]), cmap='magma')
-            im = axes[i, 3].imshow(visuals['code_maps'][i].reshape(h, w).numpy(), cmap=cmap, vmin=-0.5, vmax=K - 0.5,
+            im = axes[i, 3].imshow(visuals['code_maps'][i].reshape(*visuals['code_grid']).numpy(), cmap=cmap, vmin=-0.5, vmax=K - 0.5,
                                    interpolation='nearest', aspect='auto')
             fig.colorbar(im, ax=axes[i, 3], ticks=range(K) if K <= 16 else None)
             for j in range(4):

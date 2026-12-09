@@ -145,6 +145,7 @@ class STTransformer(nn.Module):
 
         # Nombre de patchs par frame : (128 / 16) * (160 / 16) = 8 * 10 = 80
         num_patches = (image_height // patch_height) * (image_width // patch_width)
+        self.grid = (image_height // patch_height, image_width // patch_width)        # (8, 10) : patchs par colonne, par ligne
 
         self.add_readout_token = add_readout_token #add a readout token per frame , a null vector. If the image has 80 patches, the readout token will be considered as the 81th. It will describe the action
 

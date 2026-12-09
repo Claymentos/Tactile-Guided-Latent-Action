@@ -29,3 +29,4 @@ model:
   register_dropout_std: 0.0
   recon_change_threshold: null      # null : MSE sur toute l'image ; un nombre : MSE des seuls patchs dont |frame t+1 - frame t| moyen dépasse ce seuil (pixels dans [0, 1], extracteur identity)
   action_per_patch: false           # true : une action par patch et par transition (le token de chaque patch est quantifié), au lieu d'une action par transition (readout)
+  action_window: 1                  # avec action_per_patch : taille de la fenêtre en patchs, un entier ou [hauteur, largeur] (doit diviser la grille 8 x 10). 1 : une action par patch

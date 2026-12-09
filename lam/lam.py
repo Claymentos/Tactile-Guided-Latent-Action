@@ -9,7 +9,7 @@ from lam.modules.blocks import patchify, unpatchify, SpatioTemporalTransformer, 
 from torch import Tensor
 from torchvision import transforms
 from lam.st import Transformer
-from einops import rearrange, repeat
+from einops import rearrange, reduce, repeat
 from transformers import T5EncoderModel, T5Tokenizer
 from lam.genie.modules.blocks import VectorQuantizer                                                    
 from vector_quantize_pytorch import VectorQuantize, ResidualVQ
@@ -813,13 +813,28 @@ class LAM(nn.Module):
                  register_dropout_mean=0.0,
                  register_dropout_std=0.0,
                  recon_change_threshold=None,
-                 action_per_patch=False):
+                 action_per_patch=False,
+                 action_window=1):
         super().__init__()
         # None : MSE sur toute l'image ; sinon MSE des seuls patchs qui changent de plus que ce seuil entre t et t+1
         self.recon_change_threshold = recon_change_threshold
         # False : une action par transition (le readout). True : une action par patch et par transition, le token de sortie
         # de chaque patch est quantifié (même codebook pour tous) et le décodeur l'ajoute au patch de même position.
         self.action_per_patch = action_per_patch
+        # Avec action_per_patch : taille (hauteur, largeur) en patchs des fenêtres qui reçoivent chacune une action. 1 : une
+        # action par patch. (2, 2) sur une grille 8 x 10 : 4 x 5 = 20 fenêtres de 4 patchs, donc 20 actions par transition.
+        # Les tokens de sortie des patchs d'une fenêtre sont concaténés puis projetés en un vecteur (couche apprise), et le
+        # décodeur ajoute l'action d'une fenêtre à chacun de ses patchs.
+        self.action_window = (action_window, action_window) if isinstance(action_window, int) else tuple(int(s) for s in action_window)
+        if action_per_patch:
+            grid_h, grid_w = encoder.grid                                               # (8, 10)
+            win_h, win_w = self.action_window
+            assert grid_h % win_h == 0 and grid_w % win_w == 0, \
+                f"la fenêtre {self.action_window} doit diviser la grille de patchs {encoder.grid}"
+            self.window_grid = (grid_h // win_h, grid_w // win_w)                       # (4, 5) fenêtres
+            if self.action_window != (1, 1):
+                dim = encoder.temporal_pos_embedding.weight.shape[1]
+                self.window_pool = nn.Linear(win_h * win_w * dim, dim)                  # (4 x 512) -> 512
         assert action_per_patch or getattr(encoder, 'use_spatial_attention', True), \
             "encodeur sans attention spatiale : le readout ne reçoit rien des patchs, il faut action_per_patch=True"
         self.encoder = encoder                                  # STTransformer(add_readout_token=True) : vidéo -> actions continues
@@ -924,11 +939,19 @@ class LAM(nn.Module):
         n'a vu qu'une image, elle ne décrit aucune transition.
         logits: (B, T, R + P + 1, D) tous les tokens de sortie, dans l'ordre [registres, patchs, readout]
         readout: (B, T, D)
-        returns: (B, T-1, D), ou (B, T-1, P, D) avec action_per_patch (le token de sortie de chaque patch)
+        returns: (B, T-1, D), ou (B, T-1, G, D) avec action_per_patch : une action par fenêtre de patchs (G = P si
+                 action_window vaut 1)
         '''
         if not self.action_per_patch:
             return readout[:, 1:]                                                       # (2, 4, 512)
-        return logits[:, 1:, self.num_register_tokens:-1]                               # (2, 4, 80, 512)
+        latent = logits[:, 1:, self.num_register_tokens:-1]                             # (2, 4, 80, 512)
+        if hasattr(self, 'window_pool'):
+            # Les patchs d'une même fenêtre sont regroupés (ordre ligne par ligne, comme l'extracteur), concaténés et projetés
+            win_h, win_w = self.action_window
+            grid_h, grid_w = self.window_grid
+            latent = rearrange(latent, 'b t (gh wh gw ww) d -> b t (gh gw) (wh ww d)', gh=grid_h, wh=win_h, gw=grid_w, ww=win_w)   # (2, 4, 20, 2048)
+            latent = self.window_pool(latent)                                           # (2, 4, 20, 512)
+        return latent
 
     def quantize_actions(self, logits, readout):
         '''
@@ -946,8 +969,24 @@ class LAM(nn.Module):
         indices = indices.reshape(B, T, P) if indices is not None else None
         return action_tokens, indices, commit_loss
 
+    def windows_to_patches(self, actions):
+        '''Une action par fenêtre (B, T, G, D) -> la même action recopiée sur chaque patch de sa fenêtre (B, T, P, D).'''
+        win_h, win_w = self.action_window
+        grid_h, grid_w = self.window_grid
+        return repeat(actions, 'b t (gh gw) d -> b t (gh wh gw ww) d', gh=grid_h, gw=grid_w, wh=win_h, ww=win_w)
+
+    def patches_to_windows(self, maps):
+        '''Carte par patch (..., P) -> moyenne par fenêtre (..., G). Identité sans fenêtre. Utilisé par l'évaluation.'''
+        if not hasattr(self, 'window_pool'):
+            return maps
+        win_h, win_w = self.action_window
+        grid_h, grid_w = self.window_grid
+        return reduce(maps, '... (gh wh gw ww) -> ... (gh gw)', 'mean', gh=grid_h, wh=win_h, gw=grid_w, ww=win_w)
+
     def decode(self, x, actions, registers=None, attention_mask=None):
-        # tokens des frames t (B, T-1, P, D) + actions (B, T-1, D) ou (B, T-1, P, D) -> tokens prédits des frames t+1
+        # tokens des frames t (B, T-1, P, D) + actions (B, T-1, D), (B, T-1, G, D) ou (B, T-1, P, D) -> tokens prédits
+        if hasattr(self, 'window_pool') and actions.dim() == 4:
+            actions = self.windows_to_patches(actions)                                  # (2, 4, 20, 512) -> (2, 4, 80, 512)
         return self.decoder(x, actions, registers=registers, attention_mask=attention_mask)
 
     def get_latent_actions(self, x):

@@ -272,7 +272,7 @@ def make_dataset_from_rlds(
         dataset_statistics["action"]["mask"] = np.array(action_normalization_mask)
 
     # construct the dataset
-    split = "train[:99%]" if train else "train[1%:]"
+    split = "train[:99%]" if train else "train[99%:]"      # validation : le dernier 1 %, disjoint de l'entraînement
 
     dataset = dl.DLataset.from_rlds(builder, split=split, shuffle=shuffle, num_parallel_reads=num_parallel_reads)
 
