@@ -81,16 +81,20 @@ class Identity(Extractor):
         image = self.to_image(x)
         return nn.functional.sigmoid(image)
 
-    def compute_patch_loss(self, images, previous_images, reconstruction, threshold):
+    def compute_patch_loss(self, images, previous_images, reconstruction, threshold, change_pool=None):
         """MSE calculée uniquement sur les patchs qui changent entre t et t+1 ; les patchs statiques sont ignorés.
 
         images, previous_images : frames t+1 et t réelles ; reconstruction : frames t+1 prédites. (B, T, C, H, W) dans [0, 1].
         Un patch change si sa différence absolue moyenne entre t et t+1 dépasse threshold.
+        change_pool (optionnel) : (B, T, P) -> (B, T, P), remplace le changement de chaque patch par celui de sa fenêtre
+        (moyenne), pour que la loss garde ou ignore une fenêtre entière.
         Renvoie la loss (scalaire, 0 si aucun patch ne change) et le masque (B, T, P) des patchs qui changent.
         """
         target = self.patchify(images)
         error = (self.patchify(reconstruction) - target).pow(2).mean(-1)
         change = (target - self.patchify(previous_images)).abs().mean(-1)
+        if change_pool is not None:
+            change = change_pool(change)
         mask = (change > threshold).to(error.dtype)
         loss = (mask * error).sum() / mask.sum().clamp(min=1)
         return loss, mask.bool()

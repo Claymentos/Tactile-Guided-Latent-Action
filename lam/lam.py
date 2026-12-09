@@ -22,19 +22,19 @@ IMAGENET_DEFAULT_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_DEFAULT_STD = (0.229, 0.224, 0.225)
 
 
-def reconstruction_loss(feature_extractor, logits, x, features, change_threshold=None):
+def reconstruction_loss(feature_extractor, logits, x, features, change_threshold=None, change_pool=None):
     """Loss de reconstruction des frames 1..T-1 et vidéo reconstruite, plus des métriques à logger.
 
     change_threshold=None : la loss de l'extracteur sur toute l'image (comportement d'origine).
     Sinon (extracteur Identity uniquement) : la MSE des seuls patchs dont la différence absolue moyenne entre t et t+1
     dépasse change_threshold ; la MSE sur toute l'image est gardée dans les métriques (recon_loss_full), avec la
-    fraction de patchs qui changent (change_frac).
+    fraction de patchs qui changent (change_frac). change_pool : voir compute_patch_loss (loss par fenêtre de patchs).
     """
     recon_loss, recon_video = feature_extractor.compute_loss(logits, x[:, 1:], features[:, 1:])
     if change_threshold is None:
         return recon_loss, recon_video, {}
     assert hasattr(feature_extractor, 'compute_patch_loss'), "recon_change_threshold demande l'extracteur Identity"
-    patch_loss, change_mask = feature_extractor.compute_patch_loss(x[:, 1:], x[:, :-1], recon_video, change_threshold)
+    patch_loss, change_mask = feature_extractor.compute_patch_loss(x[:, 1:], x[:, :-1], recon_video, change_threshold, change_pool)
     return patch_loss, recon_video, dict(recon_loss_full=recon_loss.detach(), change_frac=change_mask.float().mean())
 
 
@@ -914,7 +914,8 @@ class LAM(nn.Module):
         # 6. Loss de reconstruction contre les frames 1..T-1. Avec Identity : les tokens prédits sont remis en pixels
         #    (to_image + sigmoid) et comparés aux images x[:, 1:] ; avec DINO : comparés aux features[:, 1:].
         #    recon_video (2, 4, 3, 128, 160) : les images prédites
-        recon_loss, recon_video, recon_metrics = reconstruction_loss(self.feature_extractor, logits, x, features, self.recon_change_threshold)  # The first frame of x is not used as a target
+        recon_loss, recon_video, recon_metrics = reconstruction_loss(self.feature_extractor, logits, x, features, self.recon_change_threshold,
+                                                                  self.window_change if hasattr(self, 'window_pool') else None)  # The first frame of x is not used as a target
 
         if self.perceptual_regularizer is not None:
             # 7. Loss perceptuelle (optionnelle) : distance entre les features d'un réseau gelé sur les vraies images et
@@ -982,6 +983,17 @@ class LAM(nn.Module):
         win_h, win_w = self.action_window
         grid_h, grid_w = self.window_grid
         return reduce(maps, '... (gh wh gw ww) -> ... (gh gw)', 'mean', gh=grid_h, wh=win_h, gw=grid_w, ww=win_w)
+
+    def window_change(self, change):
+        '''Changement par patch (B, T, P) -> changement maximal de sa fenêtre, recopié sur chaque patch (B, T, P).
+        Avec des actions par fenêtre, la loss sur les patchs qui changent devient une loss sur les fenêtres qui changent :
+        une fenêtre compte en entier dès qu'un de ses patchs change (le max, pas la moyenne, qui diluerait un petit
+        mouvement d'autant plus que la fenêtre est grande).'''
+        win_h, win_w = self.action_window
+        grid_h, grid_w = self.window_grid
+        dims = dict(gh=grid_h, gw=grid_w, wh=win_h, ww=win_w)
+        window_max = reduce(change, 'b t (gh wh gw ww) -> b t (gh gw)', 'max', **dims)
+        return repeat(window_max, 'b t (gh gw) -> b t (gh wh gw ww)', **dims)
 
     def decode(self, x, actions, registers=None, attention_mask=None):
         # tokens des frames t (B, T-1, P, D) + actions (B, T-1, D), (B, T-1, G, D) ou (B, T-1, P, D) -> tokens prédits
