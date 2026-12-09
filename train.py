@@ -5,6 +5,7 @@ import hydra
 from omegaconf import OmegaConf, DictConfig
 from lightning.pytorch import seed_everything
 from lightning.pytorch.utilities import rank_zero_only
+from lightning.pytorch.loggers import CSVLogger
 from hydra.utils import instantiate
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -24,6 +25,11 @@ def train(config):
 
     trainer.checkpoint_callback.dirpath = f"{trainer.logger.experiment.dir}/../checkpoints/"
     save_config(config, trainer.checkpoint_callback.dirpath)
+
+    # Toutes les métriques aussi en clair dans <run>/metrics/metrics.csv (à côté de checkpoints/), lisibles sans wandb.
+    # Le logger wandb reste le premier : le code s'en sert (trainer.logger.experiment) pour les vidéos et les figures.
+    if config.get("csv_metrics", True):
+        trainer.loggers = [trainer.logger, CSVLogger(save_dir=f"{trainer.logger.experiment.dir}/..", name="metrics", version="")]
 
     trainer.fit(model=lightning_module, datamodule=data_module, ckpt_path=config.checkpoint_path)
 
