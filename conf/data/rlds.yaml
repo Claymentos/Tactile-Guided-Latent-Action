@@ -5,6 +5,7 @@ data_module:
   validation: true
   image_size: 128
   shuffle_buffer_size: 100_000
+  val_shuffle_buffer_size: null   # null : comme shuffle_buffer_size (clips de validation mis en cache en RAM)
   episodic: false
   image_aug: false
   window_size: 8

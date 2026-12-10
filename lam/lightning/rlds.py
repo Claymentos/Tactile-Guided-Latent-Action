@@ -21,6 +21,7 @@ class RLDSModule(L.LightningDataModule):
             add_actions: bool = False,
             load_proprioception: bool = True,
             skip_based_on_frequency: bool = False,
+            val_shuffle_buffer_size: int = None,
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -28,6 +29,9 @@ class RLDSModule(L.LightningDataModule):
         height, width = (image_size, image_size) if isinstance(image_size, int) else (int(s) for s in image_size)
         self.default_image_resolution = (3, height, width)
         self.shuffle_buffer_size = shuffle_buffer_size
+        # Validation : nombre de clips mis en cache en RAM (puis mélangés dans un buffer de même taille). None : comme
+        # shuffle_buffer_size. Plus petit = moins de mémoire ; il suffit qu'il couvre les clips lus (limit_val_batches).
+        self.val_shuffle_buffer_size = val_shuffle_buffer_size or shuffle_buffer_size
         self.episodic = episodic
         self.image_aug = image_aug
         self.data_mix = data_mix
@@ -50,7 +54,7 @@ class RLDSModule(L.LightningDataModule):
             self.data_mix,
             batch_transform,
             resize_resolution=self.default_image_resolution[1:],
-            shuffle_buffer_size=self.shuffle_buffer_size,
+            shuffle_buffer_size=self.shuffle_buffer_size if train else self.val_shuffle_buffer_size,
             train=train,
             image_aug=self.image_aug,
             window_size=self.window_size,

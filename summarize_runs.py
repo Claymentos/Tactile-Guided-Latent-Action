@@ -9,7 +9,9 @@ Chaque run lancé par train.py écrit, dans <save_dir>/wandb/<run>/ :
 
 Le document contient : le tableau des réglages de chaque run, un tableau comparatif des métriques clés à la dernière
 validation, puis une section par run avec l'évolution des métriques clés et toutes les métriques de validation finales.
-Pour un nom de run présent plusieurs fois (relance), c'est le dossier le plus récent qui est pris.
+Un run repris depuis un checkpoint (checkpoint_path=...) écrit dans un nouveau dossier sous le même nom : tous les
+dossiers d'un même nom sont fusionnés, dans l'ordre chronologique (au même pas, c'est le plus récent qui l'emporte), et la
+config est celle du plus récent.
 """
 import argparse
 import csv
@@ -44,7 +46,7 @@ SETTINGS = [
 
 
 def find_runs(roots):
-    """{nom du run: dossier le plus récent} pour tous les runs trouvés sous les dossiers donnés."""
+    """{nom du run: [dossiers, du plus ancien au plus récent]} pour tous les runs trouvés sous les dossiers donnés."""
     runs = {}
     for root in roots:
         for cfg_path in Path(root).glob("**/checkpoints/model_config.yaml"):
@@ -55,9 +57,9 @@ def find_runs(roots):
                 name = OmegaConf.select(OmegaConf.load(cfg_path), "trainer.logger.name")
             except Exception:
                 continue
-            if name and (name not in runs or run_dir.stat().st_mtime > runs[name].stat().st_mtime):
-                runs[name] = run_dir
-    return runs
+            if name:
+                runs.setdefault(name, []).append(run_dir)
+    return {name: sorted(dirs, key=lambda d: d.stat().st_mtime) for name, dirs in runs.items()}
 
 
 def read_metrics(run_dir):
@@ -101,9 +103,9 @@ def setting(cfg, key):
     return {True: "oui", False: "non", None: "–"}.get(value, value) if isinstance(value, (bool, type(None))) else value
 
 
-def summarize(name, run_dir):
-    cfg = OmegaConf.load(run_dir / "checkpoints" / "model_config.yaml")
-    rows = read_metrics(run_dir)
+def summarize(name, run_dirs):
+    cfg = OmegaConf.load(run_dirs[-1] / "checkpoints" / "model_config.yaml")
+    rows = [r for d in run_dirs for r in read_metrics(d)]       # ordre chronologique : le plus récent écrase au même pas
     val_rows = [r for r in rows if any(k.startswith("val/") for k in r)]
     # une validation peut être répartie sur plusieurs lignes du CSV au même pas : on fusionne par pas
     by_step = {}
@@ -111,8 +113,8 @@ def summarize(name, run_dir):
         by_step.setdefault(int(r.get("step", -1)), {}).update({k: v for k, v in r.items() if k.startswith("val/")})
     steps = sorted(by_step)
     last_train_step = max((int(r["step"]) for r in rows if "step" in r), default=None)
-    ckpts = sorted((run_dir / "checkpoints").glob("*.ckpt"))
-    return dict(name=name, dir=run_dir, cfg=cfg, steps=steps, val=by_step, last=by_step[steps[-1]] if steps else {},
+    ckpts = [p for d in run_dirs for p in sorted((d / "checkpoints").glob("*.ckpt"))]
+    return dict(name=name, dirs=run_dirs, cfg=cfg, steps=steps, val=by_step, last=by_step[steps[-1]] if steps else {},
                 last_train_step=last_train_step, ckpts=ckpts)
 
 
@@ -143,9 +145,9 @@ def write_markdown(results, out, title):
             lines.append(f"- meilleur {label} : `{n}` ({fmt(v)})")
 
     for r in results:
-        lines += ["", f"## `{r['name']}`", "", f"- dossier : `{r['dir']}`",
+        lines += ["", f"## `{r['name']}`", "", "- dossier(s) : " + ", ".join(f"`{d}`" for d in r["dirs"]) + (" (repris depuis un checkpoint)" if len(r["dirs"]) > 1 else ""),
                   f"- dernier pas d'entraînement loggé : {fmt(r['last_train_step'])} / {r['cfg'].trainer.max_steps}",
-                  f"- checkpoints : {', '.join(p.name for p in r['ckpts']) or 'aucun'}"]
+                  f"- checkpoints : {', '.join(p.name for p in r['ckpts'][-6:]) or 'aucun'}"]
         if not r["steps"]:
             lines += ["", "Aucune validation enregistrée."]
             continue

@@ -82,6 +82,7 @@ class RLDSDataset(IterableDataset):
     ) -> None:
         """Lightweight wrapper around RLDS TFDS Pipeline for use with PyTorch Data Loaders."""
         self.data_root_dir, self.data_mix, self.batch_transform = data_root_dir, data_mix, batch_transform
+        self.train, self._train_iterator = train, None
 
         # Configure RLDS Dataset(s)
         if self.data_mix in OXE_NAMED_MIXTURES:
@@ -147,7 +148,17 @@ class RLDSDataset(IterableDataset):
         return make_interleaved_dataset(**rlds_config)
 
     def __iter__(self):
-        for rlds_batch in self.dataset.as_numpy_iterator():
+        # Entraînement : le flux tf.data est infini (dataset.repeat()), __len__ ne fait que découper les époques pour
+        # Lightning. On garde donc un seul itérateur d'une époque à l'autre. En recréer un à chaque époque construisait
+        # un second pipeline, avec son propre shuffle buffer, pendant que l'ancien occupait encore la mémoire : pic de
+        # RAM et OOM au début de la 2e époque. Validation : flux fini (take + cache), un itérateur neuf à chaque passage.
+        if self.train:
+            if self._train_iterator is None:
+                self._train_iterator = self.dataset.as_numpy_iterator()
+            iterator = self._train_iterator
+        else:
+            iterator = self.dataset.as_numpy_iterator()
+        for rlds_batch in iterator:
             yield self.batch_transform(rlds_batch)
 
     def __len__(self) -> int:
