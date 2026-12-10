@@ -73,7 +73,7 @@ def pick_targets(source, change, grid, n):
     gh, gw = grid
     anchors = [(gh // 4, gw // 4), (gh // 4, (3 * gw) // 4), ((3 * gh) // 4, gw // 4), ((3 * gh) // 4, (3 * gw) // 4),
                (gh // 2, gw // 2), (0, 0), (gh - 1, gw - 1), (0, gw - 1), (gh - 1, 0)]
-    calm = change <= np.quantile(change, 0.5)
+    calm = (change <= np.quantile(change, 0.5)).reshape(grid)
     near_source = neighbourhood(source, grid, radius=1)
     targets = []
     for r, c in anchors:
