@@ -57,6 +57,11 @@ class RLDSBatchTransform:
         if self.add_actions:
             actions = rlds_batch["action"]
             sample["actions"] = torch.tensor(actions, dtype=torch.float32)
+            # pour l'évaluation : épisode du clip, et frames qui ne sont que du rembourrage (début de l'épisode)
+            if "episode_id" in rlds_batch["observation"]:
+                sample["episode"] = torch.tensor(np.asarray(rlds_batch["observation"]["episode_id"])[-1], dtype=torch.int64)
+            sample["pad_mask"] = torch.tensor(np.asarray(rlds_batch["observation"]["pad_mask"]), dtype=torch.bool)
+            sample["timestep"] = torch.tensor(np.asarray(rlds_batch["observation"]["timestep"]), dtype=torch.int64)
 
         if self.add_proprio:
             proprio = rlds_batch["observation"]["proprio"]

@@ -233,6 +233,12 @@ def make_dataset_from_rlds(
         # add timestep info
         new_obs["timestep"] = tf.range(traj_len)
 
+        # identifiant de l'épisode (hash des octets de sa première image) : sépare les épisodes pour les sondes de
+        # l'évaluation (eval_fractal.py), sans quoi les clips d'un même épisode, qui se chevauchent, fuiraient du train au test
+        first_image = next((old_obs[old][0] for old in image_obs_keys.values() if old is not None), None)
+        episode_id = tf.strings.to_hash_bucket_fast(tf.io.serialize_tensor(first_image), 2**62) if first_image is not None else tf.constant(0, tf.int64)
+        new_obs["episode_id"] = tf.repeat(episode_id, traj_len)
+
         # extracts `language_key` into the "task" dict
         task = {}
         if language_key is not None:
