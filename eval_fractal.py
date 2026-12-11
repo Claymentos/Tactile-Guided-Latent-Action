@@ -220,10 +220,12 @@ def mlp_oof(X, Y, folds, groups, device, epochs=40, hidden=256, seed=0):
         val_eps = rng.choice(episodes, max(1, len(episodes) // 10), replace=False)
         val = train & np.isin(groups, val_eps)
         fit = train & ~val
-        mx, sx = X[fit].mean(0), X[fit].std(0) + 1e-8
+        # écart-type plancher et valeurs bornées : une colonne one-hot presque jamais active donnerait sinon des
+        # entrées énormes sur les rares exemples où elle l'est, et des prédictions absurdes
+        mx, sx = X[fit].mean(0), np.maximum(X[fit].std(0), 0.05)
         my, sy = Y[fit, :6].mean(0), Y[fit, :6].std(0) + 1e-8
         to = lambda a: torch.tensor(a, dtype=torch.float32, device=device)
-        Xf, Xv, Xt = (to((X[m] - mx) / sx) for m in (fit, val, test))
+        Xf, Xv, Xt = (to(np.clip((X[m] - mx) / sx, -10, 10)) for m in (fit, val, test))
         Yf, Yv = to((Y[fit, :6] - my) / sy), to((Y[val, :6] - my) / sy)
         Gf, Gv = to(Y[fit, GRIPPER] > 0.5), to(Y[val, GRIPPER] > 0.5)
         net = nn.Sequential(nn.Linear(X.shape[1], hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU(),
