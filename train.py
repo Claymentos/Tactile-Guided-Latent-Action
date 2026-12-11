@@ -15,7 +15,7 @@ torch.set_float32_matmul_precision('high')
 
 @hydra.main(version_base=None, config_path="conf", config_name="train.yaml")
 def train(config):
-    seed_everything(42, workers=True)
+    seed_everything(config.get("seed", 42), workers=True)     # +seed=N en ligne de commande pour un autre seed
 
     lightning_module = instantiate(config.lightning_module)
     data_module = instantiate(config.data.data_module)
